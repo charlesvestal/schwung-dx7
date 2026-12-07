@@ -12,7 +12,11 @@
 #include <string.h>
 #include <math.h>
 #include <memory>
+#include <atomic>
 #include <dirent.h>
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
 
 /* Include plugin API */
 extern "C" {
@@ -187,7 +191,41 @@ typedef struct {
     /* Bank management */
     syx_bank_entry_t syx_banks[MAX_SYX_BANKS];
     int syx_bank_count;
-    int syx_bank_index;
+    int syx_bank_index;   /* -1 if the loaded bank is not in syx_banks */
+    char banks_dir[512];
+    char bank_error[128];
+
+    /* The sound before the Presets screen started browsing, edits included. */
+    bool snap_valid;
+    char snap_path[512];
+    int snap_preset;
+    char snap_name[128];
+    uint8_t snap_patch[DX7_PATCH_SIZE];
+
+    /*
+     * Bank loader. Entry points run on the audio thread, so file reads happen
+     * on a worker: request_bank_load() posts req_*, the worker fills loaded_*,
+     * apply_loaded_bank() swaps it in. loaded_* is only written once the audio
+     * thread has taken the previous result (result_seq == applied_seq).
+     */
+    char req_path[512];
+    int req_preset;
+    bool req_keep_patch;
+    std::atomic<unsigned> req_seq;
+    std::atomic<unsigned> result_seq;
+    std::atomic<unsigned> applied_seq;
+    std::atomic<bool> loader_quit;
+    pthread_t loader_thread;
+    bool loader_running;
+    int loaded_ok;
+    char loaded_path[512];
+    int loaded_preset;
+    bool loaded_keep_patch;
+    char loaded_error[128];
+    std::atomic<unsigned> loaded_req_seq;
+    unsigned applied_req_seq;
+    uint8_t loaded_patches[32][DX7_PATCH_SIZE];
+    char loaded_names[32][11];
 
     /* DX7 patch parameters (editable in realtime) */
     int algorithm;      /* Editable (0-31) */
@@ -305,81 +343,76 @@ static void v2_init_default_patch(dx7_instance_t *inst) {
     strncpy(inst->patch_name, "Init", sizeof(inst->patch_name) - 1);
 }
 
-/* v2: Load syx file into instance */
-static int v2_load_syx(dx7_instance_t *inst, const char *path) {
-    char msg[256];
-
+/* Read a 32-voice DX7 bank. No instance state, so safe on the loader thread. */
+static int read_syx_bank(const char *path,
+                         uint8_t patches[32][DX7_PATCH_SIZE],
+                         char names[32][11],
+                         char *err, size_t err_len) {
     FILE *f = fopen(path, "rb");
     if (!f) {
-        snprintf(msg, sizeof(msg), "Cannot open syx: %s", path);
-        plugin_log(msg);
+        snprintf(err, err_len, "Cannot open bank");
         return -1;
     }
-
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    /* Standard DX7 32-voice sysex is 4104 bytes */
-    if (size != 4104) {
-        snprintf(msg, sizeof(msg), "Invalid syx size: %ld (expected 4104)", size);
-        plugin_log(msg);
-        fclose(f);
-        return -1;
-    }
-
-    uint8_t *data = (uint8_t *)malloc(size);
-    if (!data) {
-        fclose(f);
-        return -1;
-    }
-
-    fread(data, 1, size, f);
+    uint8_t data[4104];
+    size_t got = fread(data, 1, sizeof(data), f);
+    int extra = fgetc(f);
     fclose(f);
 
-    /* Verify sysex header: F0 43 00 09 20 00 */
+    if (got != sizeof(data) || extra != EOF) {
+        snprintf(err, err_len, "Not a 32-voice DX7 bank");
+        return -1;
+    }
+    /* Sysex header: F0 43 0n 09 20 00 */
     if (data[0] != 0xF0 || data[1] != 0x43 || data[3] != 0x09) {
-        plugin_log("Invalid DX7 sysex header");
-        free(data);
+        snprintf(err, err_len, "Not a DX7 bank (bad header)");
         return -1;
     }
 
-    /* Extract 32 patches starting at offset 6 */
-    inst->preset_count = 32;
     for (int i = 0; i < 32; i++) {
-        uint8_t *packed = &data[6 + i * 128];
-        unpack_patch(packed, inst->patches[i]);
-
-        /* Extract name */
+        unpack_patch(&data[6 + i * 128], patches[i]);
         for (int j = 0; j < 10; j++) {
-            char c = inst->patches[i][145 + j];
-            inst->patch_names[i][j] = (c >= 32 && c < 127) ? c : ' ';
+            char c = patches[i][145 + j];
+            names[i][j] = (c >= 32 && c < 127) ? c : ' ';
         }
-        inst->patch_names[i][10] = '\0';
+        names[i][10] = '\0';
     }
-
-    free(data);
-    strncpy(inst->patch_path, path, sizeof(inst->patch_path) - 1);
-
-    snprintf(msg, sizeof(msg), "Loaded 32 patches from: %s", path);
-    plugin_log(msg);
-
+    if (err_len) err[0] = '\0';
     return 0;
 }
 
-/* Compare function for sorting banks alphabetically */
+static void install_bank(dx7_instance_t *inst, const char *path,
+                         uint8_t patches[32][DX7_PATCH_SIZE], char names[32][11]) {
+    memcpy(inst->patches, patches, 32 * DX7_PATCH_SIZE);
+    memcpy(inst->patch_names, names, 32 * 11);
+    inst->preset_count = 32;
+    strncpy(inst->patch_path, path, sizeof(inst->patch_path) - 1);
+    inst->patch_path[sizeof(inst->patch_path) - 1] = '\0';
+}
+
+/* Synchronous load: create_instance and state restore only (not the audio thread). */
+static int v2_load_syx(dx7_instance_t *inst, const char *path) {
+    uint8_t patches[32][DX7_PATCH_SIZE];
+    char names[32][11];
+    char err[128];
+    if (read_syx_bank(path, patches, names, err, sizeof(err)) != 0) {
+        return -1;
+    }
+    install_bank(inst, path, patches, names);
+    return 0;
+}
+
 static int bank_entry_cmp(const void *a, const void *b) {
     const syx_bank_entry_t *ba = (const syx_bank_entry_t *)a;
     const syx_bank_entry_t *bb = (const syx_bank_entry_t *)b;
     return strcasecmp(ba->name, bb->name);
 }
 
-/* Scan banks directory for .syx files */
-static void scan_syx_banks(dx7_instance_t *inst) {
-    char dir_path[512];
-    snprintf(dir_path, sizeof(dir_path), "%s/banks", inst->module_dir);
-
-    inst->syx_bank_count = 0;
+/* `rel` is the path inside banks/. Depth-limited in case of a symlink loop. */
+static void scan_syx_dir(dx7_instance_t *inst, const char *rel, int depth) {
+    if (depth > 8) return;
+    char dir_path[1024];
+    if (rel[0]) snprintf(dir_path, sizeof(dir_path), "%s/%s", inst->banks_dir, rel);
+    else snprintf(dir_path, sizeof(dir_path), "%s", inst->banks_dir);
 
     DIR *dir = opendir(dir_path);
     if (!dir) return;
@@ -387,29 +420,72 @@ static void scan_syx_banks(dx7_instance_t *inst) {
     struct dirent *entry;
     while ((entry = readdir(dir)) != NULL) {
         if (entry->d_name[0] == '.') continue;
-        const char *ext = strrchr(entry->d_name, '.');
-        if (!ext || strcasecmp(ext, ".syx") != 0) continue;
-        if (inst->syx_bank_count >= MAX_SYX_BANKS) {
-            plugin_log("syx bank list full, skipping extras");
-            break;
+        char child_rel[512];
+        if (rel[0]) snprintf(child_rel, sizeof(child_rel), "%s/%s", rel, entry->d_name);
+        else snprintf(child_rel, sizeof(child_rel), "%s", entry->d_name);
+
+        bool is_dir = entry->d_type == DT_DIR;
+        if (entry->d_type == DT_UNKNOWN || entry->d_type == DT_LNK) {
+            char full[1024];
+            snprintf(full, sizeof(full), "%s/%s", dir_path, entry->d_name);
+            DIR *probe = opendir(full);
+            if (probe) { is_dir = true; closedir(probe); }
+        }
+        if (is_dir) {
+            scan_syx_dir(inst, child_rel, depth + 1);
+            continue;
         }
 
+        const char *ext = strrchr(entry->d_name, '.');
+        if (!ext || strcasecmp(ext, ".syx") != 0) continue;
+        if (inst->syx_bank_count >= MAX_SYX_BANKS) continue;
+
         syx_bank_entry_t *bank = &inst->syx_banks[inst->syx_bank_count++];
-        snprintf(bank->path, sizeof(bank->path), "%s/%s", dir_path, entry->d_name);
-        strncpy(bank->name, entry->d_name, sizeof(bank->name) - 1);
+        snprintf(bank->path, sizeof(bank->path), "%s/%s", inst->banks_dir, child_rel);
+        strncpy(bank->name, child_rel, sizeof(bank->name) - 1);
         bank->name[sizeof(bank->name) - 1] = '\0';
     }
 
     closedir(dir);
+}
 
-    /* Sort alphabetically */
+static void scan_syx_banks(dx7_instance_t *inst) {
+    inst->syx_bank_count = 0;
+    scan_syx_dir(inst, "", 0);
     if (inst->syx_bank_count > 1) {
         qsort(inst->syx_banks, inst->syx_bank_count, sizeof(syx_bank_entry_t), bank_entry_cmp);
     }
+}
 
-    char msg[128];
-    snprintf(msg, sizeof(msg), "Found %d syx banks", inst->syx_bank_count);
-    plugin_log(msg);
+static int find_bank_by_path(dx7_instance_t *inst, const char *path) {
+    for (int i = 0; i < inst->syx_bank_count; i++) {
+        if (strcmp(inst->syx_banks[i].path, path) == 0) return i;
+    }
+    return -1;
+}
+
+/* Loaded bank's path inside banks/, or its full path (legacy patches.syx). */
+static const char *bank_rel_path(dx7_instance_t *inst) {
+    size_t n = strlen(inst->banks_dir);
+    if (n && strncmp(inst->patch_path, inst->banks_dir, n) == 0 && inst->patch_path[n] == '/') {
+        return inst->patch_path + n + 1;
+    }
+    return inst->patch_path;
+}
+
+/* A .syx path inside banks/: relative, no ".." segment. */
+static bool valid_bank_rel(const char *rel) {
+    if (!rel || !rel[0] || rel[0] == '/') return false;
+    if (strlen(rel) >= 400) return false;
+    for (const char *p = rel; *p; ) {
+        const char *e = strchr(p, '/');
+        size_t n = e ? (size_t)(e - p) : strlen(p);
+        if (n == 2 && p[0] == '.' && p[1] == '.') return false;
+        if (!e) break;
+        p = e + 1;
+    }
+    const char *ext = strrchr(rel, '.');
+    return ext && strcasecmp(ext, ".syx") == 0;
 }
 
 /* Switch to a specific bank by index */
@@ -576,28 +652,112 @@ static void v2_select_preset(dx7_instance_t *inst, int index) {
 
     /* Update LFO for new patch */
     inst->lfo.reset(inst->current_patch + 137);
-
-    char msg[128];
-    snprintf(msg, sizeof(msg), "Preset %d: %s (alg %d)",
-             index, inst->patch_name, inst->current_patch[134] + 1);
-    plugin_log(msg);
 }
 
-/* Switch to a specific bank by index */
+/* Audio-thread safe: no locks, no syscalls. */
+/* keep_patch: install the bank but leave the sound alone (snapshot restore). */
+static void request_bank_load(dx7_instance_t *inst, const char *full_path,
+                              int preset = 0, bool keep_patch = false) {
+    if (!inst->loader_running) return;
+    strncpy(inst->req_path, full_path, sizeof(inst->req_path) - 1);
+    inst->req_path[sizeof(inst->req_path) - 1] = '\0';
+    inst->req_preset = preset;
+    inst->req_keep_patch = keep_patch;
+    inst->req_seq.fetch_add(1, std::memory_order_release);
+}
+
+/* Wraps around the bank list. */
 static void set_syx_bank_index(dx7_instance_t *inst, int index) {
     if (inst->syx_bank_count <= 0) return;
 
     if (index < 0) index = inst->syx_bank_count - 1;
     if (index >= inst->syx_bank_count) index = 0;
 
-    inst->syx_bank_index = index;
-    v2_load_syx(inst, inst->syx_banks[index].path);
-    inst->current_preset = 0;  /* Reset to first patch in new bank */
-    v2_select_preset(inst, 0);
+    request_bank_load(inst, inst->syx_banks[index].path);
+}
 
-    char msg[128];
-    snprintf(msg, sizeof(msg), "Switched to bank %d: %s", index, inst->syx_banks[index].name);
-    plugin_log(msg);
+/* Audio thread: swap in a finished bank (memcpy only). */
+static void apply_loaded_bank(dx7_instance_t *inst) {
+    unsigned done = inst->result_seq.load(std::memory_order_acquire);
+    if (done == inst->applied_seq.load(std::memory_order_relaxed)) return;
+    unsigned answered = inst->loaded_req_seq.load(std::memory_order_relaxed);
+    if (answered != inst->req_seq.load(std::memory_order_acquire)) {
+        /* Superseded by a newer request: drop it. */
+    } else if (inst->loaded_ok) {
+        install_bank(inst, inst->loaded_path, inst->loaded_patches, inst->loaded_names);
+        inst->syx_bank_index = find_bank_by_path(inst, inst->loaded_path);
+        inst->load_error[0] = '\0';
+        inst->bank_error[0] = '\0';
+        int p = inst->loaded_preset;
+        if (p < 0 || p >= inst->preset_count) p = 0;
+        if (inst->loaded_keep_patch) inst->current_preset = p;
+        else v2_select_preset(inst, p);
+    } else {
+        /* Not load_error: Schwung shows that as the module failing to load. */
+        strncpy(inst->bank_error, inst->loaded_error, sizeof(inst->bank_error) - 1);
+        inst->bank_error[sizeof(inst->bank_error) - 1] = '\0';
+    }
+    inst->applied_req_seq = answered;
+    inst->applied_seq.store(done, std::memory_order_release);
+}
+
+static void *bank_loader_main(void *arg) {
+    dx7_instance_t *inst = (dx7_instance_t *)arg;
+
+    /* A thread created on the audio callback inherits SCHED_FIFO 70: demote
+     * it and keep it off core 3 (Schwung MODULES.md, Threading). */
+#ifdef __linux__
+    struct sched_param sp = { 0 };
+    sched_setscheduler(0, SCHED_OTHER, &sp);
+    cpu_set_t set; CPU_ZERO(&set);
+    CPU_SET(0, &set); CPU_SET(1, &set); CPU_SET(2, &set);
+    sched_setaffinity(0, sizeof(set), &set);
+#endif
+
+    unsigned handled = 0;   /* not req_seq: a request made before this runs must count */
+    while (!inst->loader_quit.load(std::memory_order_acquire)) {
+        if (inst->req_seq.load(std::memory_order_acquire) == handled) {
+            usleep(5000);
+            continue;
+        }
+
+        /* Wait until the audio thread has taken the previous result. */
+        while (inst->result_seq.load(std::memory_order_acquire) !=
+               inst->applied_seq.load(std::memory_order_acquire)) {
+            if (inst->loader_quit.load(std::memory_order_acquire)) return NULL;
+            usleep(2000);
+        }
+
+        /* Copy the newest request; retry if it changed while copying. */
+        char path[512];
+        int preset;
+        bool keep;
+        unsigned seq;
+        do {
+            seq = inst->req_seq.load(std::memory_order_acquire);
+            memcpy(path, inst->req_path, sizeof(path));
+            path[sizeof(path) - 1] = '\0';
+            preset = inst->req_preset;
+            keep = inst->req_keep_patch;
+        } while (seq != inst->req_seq.load(std::memory_order_acquire));
+        if (seq == handled) continue;
+        handled = seq;
+
+        inst->loaded_ok = read_syx_bank(path, inst->loaded_patches, inst->loaded_names,
+                                        inst->loaded_error, sizeof(inst->loaded_error)) == 0;
+        strncpy(inst->loaded_path, path, sizeof(inst->loaded_path) - 1);
+        inst->loaded_path[sizeof(inst->loaded_path) - 1] = '\0';
+        inst->loaded_preset = preset;
+        inst->loaded_keep_patch = keep;
+
+        char msg[600];
+        snprintf(msg, sizeof(msg), "%s bank: %s", inst->loaded_ok ? "Loaded" : "Failed", path);
+        plugin_log(msg);
+
+        inst->loaded_req_seq.store(seq, std::memory_order_relaxed);
+        inst->result_seq.fetch_add(1, std::memory_order_release);
+    }
+    return NULL;
 }
 
 /* v2: Allocate a voice using voice stealing.
@@ -650,8 +810,26 @@ static void* v2_create_instance(const char *module_dir, const char *json_default
 
     /* Initialize bank management */
     inst->syx_bank_count = 0;
-    inst->syx_bank_index = 0;
+    inst->syx_bank_index = -1;
     memset(inst->syx_banks, 0, sizeof(inst->syx_banks));
+    snprintf(inst->banks_dir, sizeof(inst->banks_dir), "%s/banks", module_dir);
+    inst->bank_error[0] = '\0';
+    inst->req_path[0] = '\0';
+    inst->req_preset = 0;
+    inst->req_keep_patch = false;
+    inst->snap_valid = false;
+    inst->req_seq.store(0);
+    inst->result_seq.store(0);
+    inst->applied_seq.store(0);
+    inst->loader_quit.store(false);
+    inst->loader_running = false;
+    inst->loaded_ok = 0;
+    inst->loaded_path[0] = '\0';
+    inst->loaded_preset = 0;
+    inst->loaded_keep_patch = false;
+    inst->loaded_error[0] = '\0';
+    inst->loaded_req_seq.store(0);
+    inst->applied_req_seq = 0;
 
     /* Initialize DX7 parameters to defaults */
     inst->algorithm = 0;
@@ -775,15 +953,16 @@ static void* v2_create_instance(const char *module_dir, const char *json_default
     /* Scan for .syx banks in banks/ directory */
     scan_syx_banks(inst);
 
-    /* Load patches */
+    /* Load the first bank that loads */
     int syx_result = -1;
     if (inst->syx_bank_count > 0) {
-        /* Banks found - load the first one */
-        inst->syx_bank_index = 0;
-        syx_result = v2_load_syx(inst, inst->syx_banks[0].path);
+        for (int b = 0; b < inst->syx_bank_count && syx_result != 0; b++) {
+            syx_result = v2_load_syx(inst, inst->syx_banks[b].path);
+            if (syx_result == 0) inst->syx_bank_index = b;
+        }
         if (syx_result != 0) {
             snprintf(inst->load_error, sizeof(inst->load_error),
-                     "Failed to load bank: %s", inst->syx_banks[0].name);
+                     "No bank in banks/ could be loaded");
         }
     } else {
         /* No banks found - try legacy patches.syx in module dir */
@@ -804,7 +983,15 @@ static void* v2_create_instance(const char *module_dir, const char *json_default
     /* Extract initial patch parameters */
     extract_patch_params(inst);
 
-    plugin_log("Instance created");
+    if (pthread_create(&inst->loader_thread, NULL, bank_loader_main, inst) == 0) {
+        inst->loader_running = true;
+    } else {
+        plugin_log("Bank loader thread failed to start");
+    }
+
+    char msg[64];
+    snprintf(msg, sizeof(msg), "Instance created (%d banks)", inst->syx_bank_count);
+    plugin_log(msg);
     return inst;
 }
 
@@ -812,6 +999,12 @@ static void* v2_create_instance(const char *module_dir, const char *json_default
 static void v2_destroy_instance(void *instance) {
     dx7_instance_t *inst = (dx7_instance_t*)instance;
     if (!inst) return;
+
+    if (inst->loader_running) {
+        inst->loader_quit.store(true, std::memory_order_release);
+        pthread_join(inst->loader_thread, NULL);
+        inst->loader_running = false;
+    }
 
     /* Clean up voices */
     for (int i = 0; i < MAX_VOICES; i++) {
@@ -955,25 +1148,71 @@ static int json_get_string(const char *json, const char *key, char *out, int out
     char search[64];
     snprintf(search, sizeof(search), "\"%s\":\"", key);
     const char *pos = strstr(json, search);
-    if (!pos) return -1;
+    if (!pos || out_len <= 0) return -1;
     pos += strlen(search);
-    const char *end = strchr(pos, '"');
-    if (!end) return -1;
-    int len = end - pos;
-    if (len >= out_len) len = out_len - 1;
-    strncpy(out, pos, len);
-    out[len] = '\0';
-    return len;
+    int n = 0;
+    while (*pos && *pos != '"') {
+        char c = *pos++;
+        if (c == '\\' && *pos) {
+            c = *pos++;
+            if (c == 'n') c = '\n';
+            else if (c == 't') c = '\t';
+            else if (c == 'u') {            /* ASCII only */
+                int v = 0, k = 0;
+                for (; k < 4 && pos[k]; k++) {
+                    char h = pos[k];
+                    v = v * 16 + ((h >= '0' && h <= '9') ? h - '0'
+                                : (h >= 'a' && h <= 'f') ? h - 'a' + 10
+                                : (h >= 'A' && h <= 'F') ? h - 'A' + 10 : 0);
+                }
+                pos += k;
+                c = (v > 0 && v < 128) ? (char)v : '?';
+            }
+        }
+        if (n < out_len - 1) out[n++] = c;
+    }
+    if (*pos != '"') return -1;
+    out[n] = '\0';
+    return n;
 }
 
-/* Find bank index by name, returns -1 if not found */
-static int find_bank_by_name(dx7_instance_t *inst, const char *name) {
-    for (int i = 0; i < inst->syx_bank_count; i++) {
-        if (strcmp(inst->syx_banks[i].name, name) == 0) {
-            return i;
-        }
+static void json_escape(const char *in, char *out, size_t out_len) {
+    size_t n = 0;
+    if (!out_len) return;
+    for (; *in && n + 7 < out_len; in++) {
+        unsigned char c = (unsigned char)*in;
+        if (c == '"' || c == '\\') { out[n++] = '\\'; out[n++] = (char)c; }
+        else if (c < 0x20) n += snprintf(out + n, out_len - n, "\\u%04x", c);
+        else out[n++] = (char)c;
     }
-    return -1;
+    out[n] = '\0';
+}
+
+static void snapshot_take(dx7_instance_t *inst) {
+    memcpy(inst->snap_patch, inst->current_patch, DX7_PATCH_SIZE);
+    strncpy(inst->snap_path, inst->patch_path, sizeof(inst->snap_path));
+    strncpy(inst->snap_name, inst->patch_name, sizeof(inst->snap_name));
+    inst->snap_preset = inst->current_preset;
+    inst->snap_valid = true;
+}
+
+static void snapshot_restore(dx7_instance_t *inst) {
+    if (!inst->snap_valid) return;
+    for (int i = 0; i < MAX_VOICES; i++) {
+        if (inst->voice_note[i] >= 0 && inst->voices[i]) inst->voices[i]->keyup();
+        inst->voice_keydown[i] = false;
+    }
+    memcpy(inst->current_patch, inst->snap_patch, DX7_PATCH_SIZE);
+    strncpy(inst->patch_name, inst->snap_name, sizeof(inst->patch_name));
+    inst->current_preset = inst->snap_preset;
+    extract_patch_params(inst);
+    inst->lfo.reset(inst->current_patch + 137);
+    /* Also when the bank still matches: a preview still loading must be
+     * superseded, or it would replace this sound when it lands. */
+    bool pending = inst->req_seq.load(std::memory_order_acquire) != inst->applied_req_seq;
+    if (pending || strcmp(inst->snap_path, inst->patch_path) != 0) {
+        request_bank_load(inst, inst->snap_path, inst->snap_preset, true);
+    }
 }
 
 /* v2: Set parameter */
@@ -985,20 +1224,31 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
     if (strcmp(key, "state") == 0) {
         float fval;
 
-        /* Restore bank first - try by name, fall back to index */
-        char bank_name[128];
-        int bank_idx = -1;
-        if (json_get_string(val, "syx_bank_name", bank_name, sizeof(bank_name)) > 0) {
-            bank_idx = find_bank_by_name(inst, bank_name);
-        }
-        if (bank_idx < 0 && json_get_number(val, "syx_bank_index", &fval) == 0) {
-            int idx = (int)fval;
-            if (idx >= 0 && idx < inst->syx_bank_count) {
-                bank_idx = idx;
+        /* Bank first, read directly: restore runs off the audio thread.
+         * Older saves have syx_bank_name (a file name in banks/, which is
+         * also its path) or only syx_bank_index. */
+        char bank_rel[512];
+        bool bank_done = false;
+        if (json_get_string(val, "syx_bank_path", bank_rel, sizeof(bank_rel)) > 0 ||
+            json_get_string(val, "syx_bank_name", bank_rel, sizeof(bank_rel)) > 0) {
+            if (valid_bank_rel(bank_rel)) {
+                char full[1024];
+                snprintf(full, sizeof(full), "%s/%s", inst->banks_dir, bank_rel);
+                if (strcmp(full, inst->patch_path) == 0) {
+                    bank_done = true;
+                } else if (v2_load_syx(inst, full) == 0) {
+                    inst->syx_bank_index = find_bank_by_path(inst, full);
+                    bank_done = true;
+                }
             }
         }
-        if (bank_idx >= 0) {
-            set_syx_bank_index(inst, bank_idx);
+        if (!bank_done && json_get_number(val, "syx_bank_index", &fval) == 0) {
+            int idx = (int)fval;
+            if (idx >= 0 && idx < inst->syx_bank_count &&
+                strcmp(inst->syx_banks[idx].path, inst->patch_path) != 0 &&
+                v2_load_syx(inst, inst->syx_banks[idx].path) == 0) {
+                inst->syx_bank_index = idx;
+            }
         }
 
         /* Restore preset */
@@ -1262,10 +1512,23 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
         return;
     }
 
+    apply_loaded_bank(inst);
+
     if (strcmp(key, "syx_path") == 0) {
-        v2_load_syx(inst, val);
-        if (inst->preset_count > 0) {
-            v2_select_preset(inst, 0);
+        request_bank_load(inst, val);
+    } else if (strcmp(key, "bank_path") == 0) {
+        if (valid_bank_rel(val)) {
+            char full[1024];
+            snprintf(full, sizeof(full), "%s/%s", inst->banks_dir, val);
+            request_bank_load(inst, full);
+        }
+    } else if (strcmp(key, "snapshot") == 0) {
+        /* "take" before browsing; "restore" puts that sound back, edits
+         * included. Another bank is reloaded in the background. */
+        if (strcmp(val, "take") == 0) {
+            snapshot_take(inst);
+        } else if (strcmp(val, "restore") == 0) {
+            snapshot_restore(inst);
         }
     } else if (strcmp(key, "preset") == 0) {
         int idx = atoi(val);
@@ -1601,6 +1864,33 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
     dx7_instance_t *inst = (dx7_instance_t*)instance;
     if (!inst) return -1;
 
+    apply_loaded_bank(inst);
+
+    /* Presets screen (browser.js) */
+    if (strcmp(key, "banks_dir") == 0) {
+        return snprintf(buf, buf_len, "%s", inst->banks_dir);
+    }
+    if (strcmp(key, "bank_path") == 0) {
+        return snprintf(buf, buf_len, "%s", bank_rel_path(inst));
+    }
+    if (strcmp(key, "bank_error") == 0) {
+        return snprintf(buf, buf_len, "%s", inst->bank_error);
+    }
+    if (strcmp(key, "bank_busy") == 0) {
+        unsigned req = inst->req_seq.load(std::memory_order_acquire);
+        return snprintf(buf, buf_len, "%d", req != inst->applied_req_seq ? 1 : 0);
+    }
+    if (strcmp(key, "preset_names") == 0) {
+        int w = snprintf(buf, buf_len, "[");
+        for (int i = 0; i < inst->preset_count && i < MAX_PATCHES && w < buf_len - 40; i++) {
+            char esc[64];
+            json_escape(inst->patch_names[i], esc, sizeof(esc));
+            w += snprintf(buf + w, buf_len - w, "%s\"%s\"", i ? "," : "", esc);
+        }
+        if (w < buf_len - 1) w += snprintf(buf + w, buf_len - w, "]");
+        return w;
+    }
+
     if (strcmp(key, "load_error") == 0) {
         if (inst->load_error[0]) {
             return snprintf(buf, buf_len, "%s", inst->load_error);
@@ -1654,12 +1944,13 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
     }
     /* Bank list for Shadow UI menu */
     if (strcmp(key, "syx_bank_list") == 0) {
-        scan_syx_banks(inst);  /* Rescan each time to pick up new banks */
         int written = snprintf(buf, buf_len, "[");
-        for (int i = 0; i < inst->syx_bank_count && written < buf_len - 50; i++) {
+        for (int i = 0; i < inst->syx_bank_count && written < buf_len - 300; i++) {
+            char esc[256];
+            json_escape(inst->syx_banks[i].name, esc, sizeof(esc));
             if (i > 0) written += snprintf(buf + written, buf_len - written, ",");
             written += snprintf(buf + written, buf_len - written,
-                "{\"label\":\"%s\",\"index\":%d}", inst->syx_banks[i].name, i);
+                "{\"label\":\"%s\",\"index\":%d}", esc, i);
         }
         written += snprintf(buf + written, buf_len - written, "]");
         return written;
@@ -1811,18 +2102,31 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
         const char *hierarchy = "{"
             "\"modes\":null,"
             "\"levels\":{"
+                /* root has no knobs, so List view still shows browser.js.
+                 * `children` points knob mapping outside the pages at main. */
                 "\"root\":{"
-                    "\"list_param\":\"preset\","
-                    "\"count_param\":\"preset_count\","
-                    "\"name_param\":\"preset_name\","
-                    "\"children\":null,"
-                    "\"knobs\":[\"output_level\",\"octave_transpose\",\"feedback\",\"lfo_speed\",\"lfo_pmd\",\"lfo_amd\"],"
+                    "\"children\":\"main\","
+                    "\"knobs\":[],"
                     "\"params\":["
+                        "\"browse\","
+                        "{\"level\":\"main\",\"label\":\"Main\"},"
                         "{\"level\":\"global\",\"label\":\"Global\"},"
                         "{\"level\":\"lfo\",\"label\":\"LFO\"},"
                         "{\"level\":\"pitch_eg\",\"label\":\"Pitch EG\"},"
-                        "{\"level\":\"operators\",\"label\":\"Operators\"},"
-                        "{\"level\":\"banks\",\"label\":\"Choose Bank\"}"
+                        "{\"level\":\"operators\",\"label\":\"Operators\"}"
+                    "]"
+                "},"
+                "\"main\":{"
+                    "\"label\":\"Main\","
+                    "\"children\":null,"
+                    "\"knobs\":[\"output_level\",\"octave_transpose\",\"feedback\",\"lfo_speed\",\"lfo_pmd\",\"lfo_amd\"],"
+                    "\"params\":["
+                        "{\"key\":\"output_level\",\"label\":\"Output Level\"},"
+                        "{\"key\":\"octave_transpose\",\"label\":\"Octave\"},"
+                        "{\"key\":\"feedback\",\"label\":\"Feedback\"},"
+                        "{\"key\":\"lfo_speed\",\"label\":\"LFO Speed\"},"
+                        "{\"key\":\"lfo_pmd\",\"label\":\"LFO PMD\"},"
+                        "{\"key\":\"lfo_amd\",\"label\":\"LFO AMD\"}"
                     "]"
                 "},"
                 "\"global\":{"
@@ -2143,14 +2447,6 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
                         "{\"key\":\"op6_key_lc\",\"label\":\"Left Curve\"},"
                         "{\"key\":\"op6_key_rc\",\"label\":\"Right Curve\"}"
                     "]"
-                "},"
-                "\"banks\":{"
-                    "\"label\":\"SYX Banks\","
-                    "\"items_param\":\"syx_bank_list\","
-                    "\"select_param\":\"syx_bank_index\","
-                    "\"children\":null,"
-                    "\"knobs\":[],"
-                    "\"params\":[]"
                 "}"
             "}"
         "}";
@@ -2174,6 +2470,13 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
         /* Build chain_params JSON dynamically to include all parameters */
         int w = 0;
         w += snprintf(buf + w, buf_len - w, "[");
+
+        /* The Presets screen (browser.js) */
+        w += snprintf(buf + w, buf_len - w,
+            "{\"key\":\"browse\",\"name\":\"Presets\",\"type\":\"canvas\","
+            "\"canvas_script\":\"browser.js\",\"as_page\":true,\"enterable\":true,"
+            "\"page_first\":true,\"show_value\":false,"
+            "\"extra_keys\":[\"bank_path\",\"preset_name\",\"current_preset\",\"bank_busy\"]},");
 
         /* Basic params */
         w += snprintf(buf + w, buf_len - w,
@@ -2249,20 +2552,18 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
     }
     /* State serialization for patch save/load */
     if (strcmp(key, "state") == 0) {
-        /* Save bank by name for robustness (index can change if banks added/removed) */
-        const char *bank_name = "";
-        if (inst->syx_bank_count > 0 && inst->syx_bank_index < inst->syx_bank_count) {
-            bank_name = inst->syx_banks[inst->syx_bank_index].name;
-        }
+        /* By path, since the index moves; syx_bank_name for older builds. */
+        char bank_esc[512];
+        json_escape(bank_rel_path(inst), bank_esc, sizeof(bank_esc));
         /* Build state JSON with all editable params */
         int w = 0;
         w += snprintf(buf + w, buf_len - w,
-            "{\"syx_bank_name\":\"%s\",\"syx_bank_index\":%d,\"preset\":%d,\"octave_transpose\":%d,\"output_level\":%d,"
+            "{\"syx_bank_path\":\"%s\",\"syx_bank_name\":\"%s\",\"syx_bank_index\":%d,\"preset\":%d,\"octave_transpose\":%d,\"output_level\":%d,"
             "\"algorithm\":%d,\"feedback\":%d,\"osc_sync\":%d,\"transpose\":%d,"
             "\"lfo_speed\":%d,\"lfo_delay\":%d,\"lfo_pmd\":%d,\"lfo_amd\":%d,\"lfo_wave\":%d,\"lfo_sync\":%d,\"lfo_pms\":%d,"
             "\"pitch_eg_r1\":%d,\"pitch_eg_r2\":%d,\"pitch_eg_r3\":%d,\"pitch_eg_r4\":%d,"
             "\"pitch_eg_l1\":%d,\"pitch_eg_l2\":%d,\"pitch_eg_l3\":%d,\"pitch_eg_l4\":%d",
-            bank_name, inst->syx_bank_index, inst->current_preset, inst->octave_transpose, inst->output_level,
+            bank_esc, bank_esc, inst->syx_bank_index, inst->current_preset, inst->octave_transpose, inst->output_level,
             inst->algorithm, inst->feedback, inst->osc_sync, inst->transpose,
             inst->lfo_speed, inst->lfo_delay, inst->lfo_pmd, inst->lfo_amd, inst->lfo_wave, inst->lfo_sync, inst->lfo_pms,
             inst->pitch_eg_r1, inst->pitch_eg_r2, inst->pitch_eg_r3, inst->pitch_eg_r4,
@@ -2308,6 +2609,8 @@ static void v2_render_block(void *instance, int16_t *out, int frames) {
         memset(out, 0, frames * 2 * sizeof(int16_t));
         return;
     }
+
+    apply_loaded_bank(inst);
 
     /* Clear output */
     memset(out, 0, frames * 2 * sizeof(int16_t));
