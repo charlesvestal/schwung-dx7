@@ -45,6 +45,24 @@ function fit(ctx, text, maxW) {
     return s + '..';
 }
 
+/* Schwung doesn't know what a canvas page shows, so speak it from here. */
+function say(text) {
+    if (text && typeof host_send_screenreader === 'function') host_send_screenreader(text);
+}
+
+function sayRow(ctx, st) {
+    say(st.row === 0
+        ? `Bank, ${stripSyx(baseName(loadedBankRel(ctx))) || 'none'}`
+        : `Preset, ${String(ctx.getParam('preset_name') || '').trim() || 'none'}`);
+}
+
+function itemLabel(st) {
+    if (st.mode === 'presets') return st.names.length ? `${st.cursor + 1}, ${st.names[st.cursor]}` : st.message;
+    const it = st.items[st.cursor];
+    if (!it) return st.message;
+    return it.kind === 'up' ? 'Up one folder' : it.kind === 'dir' ? `Folder, ${it.name}` : it.name;
+}
+
 /* ----------------------------------------------------------- DSP reads */
 
 function loadedBankRel(ctx) {
@@ -121,6 +139,7 @@ function enterFolder(ctx, st, rel, focusRel) {
     const at = st.items.findIndex((it) => it.rel === focusRel);
     st.cursor = at >= 0 ? at : 0;
     st.message = st.items.length ? '' : 'Empty folder';
+    say(`${rel ? baseName(rel) : 'Banks'}, ${itemLabel(st)}`);
 }
 
 function openBanks(ctx, st) {
@@ -146,6 +165,7 @@ function openPresets(ctx, st, orig, fromBanks) {
     st.fromBanks = fromBanks || null;
     st.cursor = Math.min(currentPreset(ctx), Math.max(0, st.names.length - 1));
     st.message = st.names.length ? '' : 'No presets';
+    say(`Presets, ${itemLabel(st)}`);
 }
 
 /* ------------------------------------------------------------ gestures */
@@ -153,16 +173,19 @@ function openPresets(ctx, st, orig, fromBanks) {
 function onJog(ctx, st, d) {
     if (st.mode === 'rows') {
         st.row = d > 0 ? 1 : 0;
+        sayRow(ctx, st);
     } else if (st.mode === 'banks') {
         if (!st.items.length) return;
         st.cursor = Math.max(0, Math.min(st.items.length - 1, st.cursor + d));
         st.message = '';
+        say(itemLabel(st));
     } else if (st.mode === 'presets') {
         const n = st.names.length;
         if (!n) return;
         st.cursor = ((st.cursor + d) % n + n) % n;
         ctx.setParam('preset', String(st.cursor));
         st.changed = true;
+        say(itemLabel(st));
     }
 }
 
@@ -182,11 +205,12 @@ function onClick(ctx, st) {
         ctx.setParam('bank_path', it.rel);
         waitForBank(ctx);
         const err = ctx.getParam('bank_error');
-        if (err) { st.message = err; return; }   /* nothing loaded, nothing to restore */
+        if (err) { st.message = err; say(err); return; }   /* nothing loaded, nothing to restore */
         openPresets(ctx, st, before, { folder: st.folder, rel: it.rel });
     } else if (st.mode === 'presets') {
         if (currentPreset(ctx) !== st.cursor) ctx.setParam('preset', String(st.cursor));
         toRows(st, 1);
+        say(`Loaded ${st.names[st.cursor] || ''}`);
     }
 }
 
@@ -194,7 +218,7 @@ function onClick(ctx, st) {
 function onBack(ctx, st) {
     if (st.mode === 'banks') {
         if (st.folder) enterFolder(ctx, st, dirName(st.folder), st.folder);
-        else toRows(st, 0);
+        else { toRows(st, 0); sayRow(ctx, st); }
         return true;
     }
     if (st.mode === 'presets') {
@@ -207,6 +231,7 @@ function onBack(ctx, st) {
             enterFolder(ctx, st, st.fromBanks.folder, st.fromBanks.rel);
         } else {
             toRows(st, 1);
+            sayRow(ctx, st);
         }
         return true;
     }

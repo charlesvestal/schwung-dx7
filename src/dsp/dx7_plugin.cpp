@@ -224,6 +224,7 @@ typedef struct {
     char loaded_error[128];
     std::atomic<unsigned> loaded_req_seq;
     unsigned applied_req_seq;
+    unsigned cancelled_req_seq;   /* a state restore replaced this request */
     uint8_t loaded_patches[32][DX7_PATCH_SIZE];
     char loaded_names[32][11];
 
@@ -681,8 +682,9 @@ static void apply_loaded_bank(dx7_instance_t *inst) {
     unsigned done = inst->result_seq.load(std::memory_order_acquire);
     if (done == inst->applied_seq.load(std::memory_order_relaxed)) return;
     unsigned answered = inst->loaded_req_seq.load(std::memory_order_relaxed);
-    if (answered != inst->req_seq.load(std::memory_order_acquire)) {
-        /* Superseded by a newer request: drop it. */
+    if (answered != inst->req_seq.load(std::memory_order_acquire) ||
+        answered == inst->cancelled_req_seq) {
+        /* Superseded by a newer request or a state restore: drop it. */
     } else if (inst->loaded_ok) {
         install_bank(inst, inst->loaded_path, inst->loaded_patches, inst->loaded_names);
         inst->syx_bank_index = find_bank_by_path(inst, inst->loaded_path);
@@ -830,6 +832,7 @@ static void* v2_create_instance(const char *module_dir, const char *json_default
     inst->loaded_error[0] = '\0';
     inst->loaded_req_seq.store(0);
     inst->applied_req_seq = 0;
+    inst->cancelled_req_seq = 0;
 
     /* Initialize DX7 parameters to defaults */
     inst->algorithm = 0;
@@ -1223,6 +1226,10 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
     /* State restore from patch save */
     if (strcmp(key, "state") == 0) {
         float fval;
+
+        /* A bank still loading must not land on top of this state. */
+        unsigned newest = inst->req_seq.load(std::memory_order_acquire);
+        if (newest != inst->applied_req_seq) inst->cancelled_req_seq = newest;
 
         /* Bank first, read directly: restore runs off the audio thread.
          * Older saves have syx_bank_name (a file name in banks/, which is
@@ -1962,9 +1969,11 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
         return snprintf(buf, buf_len, "%d", inst->syx_bank_count);
     }
     if (strcmp(key, "syx_bank_name") == 0) {
-        if (inst->syx_bank_count > 0 && inst->syx_bank_index < inst->syx_bank_count) {
+        if (inst->syx_bank_index >= 0 && inst->syx_bank_index < inst->syx_bank_count) {
             return snprintf(buf, buf_len, "%s", inst->syx_banks[inst->syx_bank_index].name);
         }
+        /* A bank added since the scan is loaded but not in the list. */
+        if (inst->patch_path[0]) return snprintf(buf, buf_len, "%s", bank_rel_path(inst));
         return snprintf(buf, buf_len, "No banks");
     }
     /* DX7 parameters */
