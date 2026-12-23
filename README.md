@@ -35,7 +35,7 @@ Dexed FM synthesizer module for Ableton Move, using the MSFA engine from Dexed.
 
 ## Loading Patches
 
-Dexed scans the `banks/` folder in its module directory for .syx files on startup.
+Put .syx files in the `banks/` folder in the module directory. Subfolders work too.
 
 ### Quick Setup
 
@@ -44,8 +44,7 @@ Dexed scans the `banks/` folder in its module directory for .syx files on startu
    ```bash
    scp *.syx ableton@move.local:/data/UserData/schwung/modules/sound_generators/dexed/banks/
    ```
-3. Restart Schwung to load the new banks
-4. Use "Choose Bank" in the Shadow UI to switch between banks
+3. Open Dexed's Presets page (Schwung 1.6.2 or later) and pick a bank
 
 ### Patch File Format
 

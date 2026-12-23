@@ -79,6 +79,7 @@ echo "Packaging..."
 cat src/module.json > dist/dexed/module.json
 [ -f src/help.json ] && cat src/help.json > dist/dexed/help.json
 cat src/ui.js > dist/dexed/ui.js
+cat src/browser.js > dist/dexed/browser.js
 cat build/dsp.so > dist/dexed/dsp.so
 chmod +x dist/dexed/dsp.so
 
